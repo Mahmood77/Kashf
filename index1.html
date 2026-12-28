@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مطابقة الكشوفات</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef5f3;--card:#fff;--ink:#10302a;--main:#0b7a66;--bad:#c0362c}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1715;--card:#162522;--ink:#e6f2ef;--bad:#ff8b81}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+header{background:linear-gradient(135deg,#0b7a66,#0e4f63);color:#fff;padding:44px 18px 22px;border-radius:0 0 26px 26px}
+h1{margin:0;font-size:1.6rem}
+main{max-width:640px;margin:auto;padding:14px}
+.card{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px;box-shadow:0 2px 8px #0002}
+input{width:100%;margin-top:6px;color:inherit;font:inherit}
+button{width:100%;border:0;border-radius:14px;padding:15px;background:var(--main);color:#fff;font:700 1.05rem system-ui}
+button:disabled{opacity:.5}
+progress{width:100%;height:14px;accent-color:var(--main)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;text-align:center}
+.stats .card{margin:0;padding:8px}.stats b{display:block;font-size:1.5rem}
+.row{border-top:1px solid #8884;padding:8px 0;font-variant-numeric:tabular-nums}
+.bad{color:var(--bad)}
+</style>
+</head>
+<body>
+<header><h1>مطابقة الكشوفات</h1><div>كشف المذخر مقابل كشف الصيدلية</div></header>
+<main>
+<details class="card" id="set"><summary>مفتاح Gemini</summary><input id="key" type="password"></details>
+<label class="card" style="display:block"><b>كشف المذخر (PDF أو صور)</b><input type="file" id="f0" accept="application/pdf,image/*" multiple></label>
+<label class="card" style="display:block"><b>كشف الصيدلية (PDF أو صور)</b><input type="file" id="f1" accept="application/pdf,image/*" multiple></label>
+<button id="go">قارن الكشفين</button>
+<div class="card" id="prog" hidden style="margin-top:12px"><progress id="bar" max="100" value="0"></progress><div id="pct"></div></div>
+<p id="status"></p>
+<div id="out"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let B='__GEMINI_KEY__';if(B.startsWith('__'))B='';
+$('key').value=localStorage.getItem('key')||B;
+$('key').onchange=()=>localStorage.setItem('key',$('key').value.trim());
+
+window.addEventListener('error',e=>{$('status').textContent='خطأ في الصفحة: '+e.message});
+window.addEventListener('unhandledrejection',e=>{$('status').textContent='خطأ غير معالج: '+(e.reason?.message||e.reason)});
+
+const BASE=`هذه صفحة واحدة من كشف حساب. استخرج كل سطر قائمة بالترتيب بدون تخطي ولا تخمين. تتبع كل سطر أفقياً بدقة لأن الصفحة قد تكون مائلة. سطر المجموع ليس قائمة.
+أجب JSON فقط: {"rows":[{"no":"61093","date":"","amount":121390,"ret":false,"check":121390}],"totalSale":null,"totalRet":null,"balance":null}
+amount رقم موجب بدون فواصل.`;
+const HINT=[
+`كشف المذخر: المبلغ من عمود "عليه(دينار)" مع ret=false، أو من عمود "له(دينار)" مع ret=true. check هو عمود "متبقي(دينار)" بدون إشارة. totalSale مجموع "عليه" و totalRet مجموع "له" إذا ظهر سطر المجموع.`,
+`كشف الصيدلية: المبلغ من عمود "المبلغ علينا" مع ret=false، أو من "المبلغ لنا" مع ret=true، حسب العمود لا حسب اسم القائمة. no من عمود "السند". check=amount. balance هو "الرصيد" أعلى الصفحة الأولى كرقم موجب إن ظهر.`];
+
+const MODELS=['gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemini-3.6-flash','gemini-flash-latest'];
+
+async function ask(data,mime,side,tries=0){
+  const model=MODELS[tries%MODELS.length];
+  const res=await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method:'POST',
+      headers:{
+        'Content-Type':'application/json',
+        'x-goog-api-key':$('key').value.trim()
+      },
+      body:JSON.stringify({
+        contents:[{
+          parts:[
+            {text:BASE+'\n'+HINT[side]},
+            {inline_data:{mime_type:mime,data}}
+          ]
+        }],
+        generationConfig:{responseMimeType:'application/json',temperature:0}
+      })
+    }
+  );
+  const j=await res.json().catch(()=>({}));
+  if((res.status===429||res.status>=500)&&tries<6){
+    const wait=Math.min(20000,1500*(2**tries));
+    $('status').textContent=`${model}: خطأ ${res.status} (${j.error?.message||''}) — إعادة خلال ${Math.round(wait/1000)}ث`;
+    await new Promise(r=>setTimeout(r,wait));
+    return ask(data,mime,side,tries+1);
+  }
+  if(!res.ok)throw Error(`${model} ${res.status}: ${j.error?.message||'فشل الطلب'}`);
+  const c=j.candidates?.[0];
+  if(c?.finishReason!=='STOP')throw Error('قراءة صفحة ما اكتملت');
+  return JSON.parse(c.content.parts.map(p=>p.text||'').join(''));
+}
+
+const fileToBase64=file=>new Promise((resolve,reject)=>{
+  const r=new FileReader();
+  r.onload=()=>resolve(String(r.result).split(',')[1]||'');
+  r.onerror=()=>reject(new Error('تعذرت قراءة الملف'));
+  r.readAsDataURL(file);
+});
+
+async function prepareFiles(fileList){
+  const out=[];
+  for(const file of Array.from(fileList||[])){
+    const isPdf=file.type==='application/pdf'||file.name.toLowerCase().endsWith('.pdf');
+    if(isPdf){
+      const {PDFDocument}=PDFLib;
+      const src=await PDFDocument.load(await file.arrayBuffer());
+      for(let i=0;i<src.getPageCount();i++){
+        const d=await PDFDocument.create(),[p]=await d.copyPages(src,[i]);
+        d.addPage(p);
+        out.push({data:await d.saveAsBase64(),mime:'application/pdf'});
+      }
+    }else if(file.type.startsWith('image/')||/\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)){
+      const b64=await fileToBase64(file);
+      const mime=file.type||'image/jpeg';
+      out.push({data:b64,mime});
+    }else{
+      throw Error('صيغة ملف غير مدعومة: '+file.name);
+    }
+  }
+  return out;
+}
+
+const normalizeRow=(x,page)=>{
+  const rawAmt=Number(x.amount)||0;
+  const ret=!!x.ret||rawAmt<0;
+  const amount=Math.abs(rawAmt);
+  const check=x.check==null?null:Math.abs(Number(x.check)||0);
+  const no=String(x.no??'').trim();
+  return {...x,no,amount,ret,check,page};
+};
+
+const money=n=>Number(n).toLocaleString('en-US');
+const key=r=>(r.ret?'R':'')+String(r.no).replace(/\D/g,'').replace(/^0+/,'');
+const sum=(l,ret)=>l.filter(r=>!!r.ret===ret).reduce((s,r)=>s+Number(r.amount),0);
+const el=(tag,cls,text)=>{const e=document.createElement(tag);e.className=cls;if(text!=null)e.textContent=text;return e};
+function card(title,lines,cls){
+  const c=el('div','card');c.append(el('b',lines.length?cls||'':'',`${title} (${lines.length})`));
+  lines.forEach(t=>c.append(el('div','row',t)));$('out').append(c);
+}
+
+$('go').onclick=async()=>{
+  if(!$('key').value.trim()||!$('f0').files.length||!$('f1').files.length){$('status').textContent='اختر الملفين وتأكد من المفتاح.';return}
+  $('go').disabled=true;$('out').textContent='';$('prog').hidden=false;$('bar').value=0;$('pct').textContent='تجهيز الملفات… 0%';
+  try{
+    const jobs=[];
+    for(let s=0;s<2;s++){
+      const items=await prepareFiles($('f'+s).files);
+      items.forEach((item,page)=>jobs.push({data:item.data,mime:item.mime,s,page}));
+    }
+    let next=0,done=0;
+    const worker=async()=>{
+      while(next<jobs.length){
+        const j=jobs[next++];j.res=await ask(j.data,j.mime,j.s);
+        $('bar').value=Math.round(++done/jobs.length*100);
+        $('pct').textContent=`الإنجاز ${$('bar').value}% — ${done} من ${jobs.length} صفحة`;
+        $('status').textContent='';
+      }
+    };
+    await worker();
+    const side=s=>jobs.filter(j=>j.s===s).map(j=>j.res);
+    const data=[0,1].map(s=>side(s).flatMap((r,p)=>(r.rows||[]).map(x=>normalizeRow(x,p+1))));
+    if(!data[0].length||!data[1].length)throw Error('ما لكيت قوائم بأحد الكشفين');
+
+    const checks=[];
+    const find=(s,k)=>side(s).map(r=>r[k]).filter(v=>v!=null).pop();
+    for(const [k,ret,label] of [['totalSale',false,'بيع'],['totalRet',true,'إرجاع']]){
+      const printed=find(0,k),got=sum(data[0],ret);
+      checks.push(printed==null?`⚠️ مجموع ${label} للمذخر ما انقرا، دققه يدوياً: ${money(got)}`:Math.abs(printed)===got?`✅ مجموع ${label} للمذخر مطابق: ${money(got)}`:`⚠️ مجموع ${label} للمذخر: المطبوع ${money(printed)} والمقروء ${money(got)}`);
+    }
+    const bal=find(1,'balance'),net=sum(data[1],false)-sum(data[1],true);
+    if(bal!=null)checks.push(Math.abs(bal)===Math.abs(net)?'✅ رصيد الصيدلية مطابق':`⚠️ رصيد الصيدلية المطبوع ${money(bal)} والمقروء ${money(net)} (ممكن صفحة ناقصة أو قراءة غلط)`);
+    data[0].filter(r=>r.check!=null&&Number(r.check)!==Number(r.amount)).forEach(r=>checks.push(`⚠️ دقق ${r.no} بالصفحة ${r.page}`));
+
+    const name=r=>`${r.ret?'إرجاع ':''}${r.no} (ص${r.page})`;
+    const line=r=>`${name(r)} — ${money(r.amount)}`;
+
+    // تجميع القوائم حسب المفتاح (رقم + نوع) في كل كشف لدعم التكرار
+    const groupByKey=list=>{
+      const map=new Map();
+      for(const r of list){
+        const k=key(r);
+        if(!map.has(k))map.set(k,[]);
+        map.get(k).push(r);
+      }
+      return map;
+    };
+    const g0=groupByKey(data[0]);
+    const g1=groupByKey(data[1]);
+    const allKeys=new Set([...g0.keys(),...g1.keys()]);
+
+    let same=0;
+    const diff=[];
+    const repDiff=[];
+    const leftover0=[];
+    const leftover1=[];
+
+    for(const k of allKeys){
+      const aList=(g0.get(k)||[]).slice();
+      const bList=(g1.get(k)||[]).slice();
+
+      // 1) مطابقة الأزواج المتساوية في المبلغ أولاً
+      const remA=[],remB=[];
+      const usedB=new Set();
+      for(const a of aList){
+        const idx=bList.findIndex((b,i)=>!usedB.has(i)&&+b.amount===+a.amount);
+        if(idx>=0){usedB.add(idx);same++;}
+        else remA.push(a);
+      }
+      bList.forEach((b,i)=>{if(!usedB.has(i))remB.push(b);});
+
+      // 2) إذا تبقى في أحد الطرفين فقط (والآخر لا يملك أي سطر بهذا المفتاح) -> ناقصة
+      if(aList.length===0&&remB.length>0){leftover1.push(...remB);continue;}
+      if(bList.length===0&&remA.length>0){leftover0.push(...remA);continue;}
+
+      // 3) إذا كان هناك فرق في عدد التكرارات (أو تكرار زائد في أحد الكشفين) -> فرق بالتكرار
+      if(aList.length!==bList.length){
+        const aSummary=aList.map(r=>`${money(r.amount)} (ص${r.page})`).join('، ')||'لا يوجد';
+        const bSummary=bList.map(r=>`${money(r.amount)} (ص${r.page})`).join('، ')||'لا يوجد';
+        const sample=aList[0]||bList[0];
+        repDiff.push(`${sample.ret?'إرجاع ':''}${sample.no}: المذخر (${aList.length}×: ${aSummary}) ↔ الصيدلية (${bList.length}×: ${bSummary})`);
+      }
+
+      // 4) مطابقة المتبقي من نفس المفتاح كفرق في السعر
+      const pairs=Math.min(remA.length,remB.length);
+      for(let i=0;i<pairs;i++){
+        const a=remA[i],b=remB[i];
+        diff.push(`${name(a)}: المذخر ${money(a.amount)} | الصيدلية ${money(b.amount)} (ص${b.page}) | الفرق ${money(a.amount-b.amount)}`);
+      }
+      if(remA.length>pairs)leftover0.push(...remA.slice(pairs));
+      if(remB.length>pairs)leftover1.push(...remB.slice(pairs));
+    }
+
+    // محاولة ربط القوائم المتبقية ذات نفس النوع والمبلغ برقم مختلف
+    const renum=[];
+    const rest1=leftover1.slice();
+    const take1=f=>{const i=rest1.findIndex(f);return i<0?null:rest1.splice(i,1)[0]};
+    const left0=leftover0.filter(a=>{
+      const b=take1(b=>!!a.ret===!!b.ret&&+a.amount===+b.amount);
+      if(b)renum.push(`المذخر ${name(a)} ↔ الصيدلية ${name(b)} — ${money(a.amount)}`);
+      return !b;
+    });
+
+    const st=el('div','stats');
+    [['متطابقة',same],['مختلفة',diff.length],['فرق بالتكرار',repDiff.length]].forEach(([t,n])=>{const c=el('div','card',t);c.prepend(el('b','',n));st.append(c)});
+    $('out').append(st);
+    card('التدقيق',checks);
+    card('فرق بالتكرار',repDiff,'bad');
+    card('مختلفة بالمبلغ',diff,'bad');
+    card('عند المذخر وما موجودة بالصيدلية',left0.map(line),'bad');
+    card('بالصيدلية وما موجودة عند المذخر',rest1.map(line),'bad');
+    card('ربما نفس القائمة برقم مختلف',renum);
+    $('status').textContent='';
+  }catch(e){$('status').textContent='صار خطأ: '+e.message}
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
